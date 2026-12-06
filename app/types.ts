@@ -1,10 +1,19 @@
 // Types for MBA Copilot
 
+/** The copilot's name, shown in the browser tab, the header and the sign-in page. */
+export const APP_NAME = "Giancarlo's MBA Copilot";
+
+/** How the backend handles a message: an ordinary question, a new quiz, or quiz answers. */
+export type ChatMode = 'answer' | 'quiz' | 'quiz_check';
+
 export interface Message {
   role: 'user' | 'assistant';
   content: string;
   sources?: Source[];
   weakMatches?: boolean; // No passage reached the minimum relevance: sources are the closest ones
+  kind?: ChatMode; // For an answer: the mode it was written in
+  quizClosed?: boolean; // A quiz the student chose not to answer
+  followUps?: string[]; // Suggested next questions, shown under the latest answer
 }
 
 export interface Source {
@@ -12,6 +21,8 @@ export interface Source {
   score: number;
   filename: string;
   document_id: string;
+  page_start?: number | null; // First page (or slide) the passage draws on; PDFs and decks
+  page_end?: number | null;
 }
 
 export interface Document {
@@ -26,6 +37,11 @@ export interface ChatRequest {
   history?: { role: string; content: string }[];
   settings?: ChatSettings;
   document_ids?: string[]; // Filter to specific documents
+  mode?: ChatMode;
+}
+
+export interface SuggestResponse {
+  questions: string[];
 }
 
 export interface ChatResponse {

@@ -3,10 +3,14 @@
 import {
   ChevronDown,
   ChevronRight,
+  Download,
   FileText,
   FolderUp,
+  GraduationCap,
+  Lightbulb,
   Menu,
   MessageSquarePlus,
+  RefreshCw,
   Send,
   Settings,
   Sparkles,
@@ -21,6 +25,7 @@ import PasswordGate from './components/PasswordGate';
 import SetupDiagnostics from './components/SetupDiagnostics';
 import SettingsModal, { loadSettings } from './components/SettingsModal';
 import type {
+  ChatMode,
   ChatResponse,
   ChatSettings,
   DiagnosticsResult,
@@ -28,9 +33,12 @@ import type {
   DocumentsResponse,
   ExtractResponse,
   Message,
+  SuggestResponse,
   UploadResponse,
 } from './types';
-import { DEFAULT_SETTINGS } from './types';
+import { APP_NAME, DEFAULT_SETTINGS } from './types';
+import { conversationFilename, conversationMarkdown } from '@/lib/conversation-export';
+import { sourceLocation } from '@/lib/source-location';
 import { summarizeUploads } from '@/lib/upload-summary';
 import {
   DESELECTED_KEY,
@@ -94,6 +102,22 @@ function discardDocument(id: string): Promise<Response> {
   return fetch(`/api/backend/documents/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
+/** Ask the backend for suggested questions; [] when there are none or the request fails. */
+async function fetchSuggestions(body: Record<string, unknown>): Promise<string[]> {
+  try {
+    const res = await fetch('/api/backend/suggest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) return [];
+    const data: SuggestResponse = await res.json();
+    return Array.isArray(data.questions) ? data.questions : [];
+  } catch {
+    return [];
+  }
+}
+
 /** A list of strings kept in this browser's localStorage, or [] when missing or invalid. */
 function readStoredList(key: string): string[] {
   try {
@@ -142,6 +166,12 @@ export default function Home() {
   const [diagnostics, setDiagnostics] = useState<DiagnosticsResult | null>(null);
   const [settings, setSettings] = useState<ChatSettings>(DEFAULT_SETTINGS);
   const [expandedSources, setExpandedSources] = useState<Set<number>>(new Set());
+  // Opening questions written from the ticked documents. `chatKey` changes with each new
+  // chat (and the refresh button); suggestions for an older key are still loading.
+  const [chatKey, setChatKey] = useState(0);
+  const [startSuggestions, setStartSuggestions] = useState<{ key: number; questions: string[] } | null>(
+    null,
+  );
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   // The latest lists, for code that reads them after an await or from a callback made
@@ -249,15 +279,40 @@ export default function Home() {
     }
   }, [error]);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!input.trim() || isLoading) return;
+  // After Quiz me, the student's next message is graded as their answers, unless they
+  // close the quiz.
+  const lastMessage = messages[messages.length - 1];
+  const answeringQuiz =
+    lastMessage?.role === 'assistant' && lastMessage.kind === 'quiz' && !lastMessage.quizClosed;
+
+  const closeQuiz = () => {
+    setMessages((prev) =>
+      prev.map((m, i) => (i === prev.length - 1 && m.kind === 'quiz' ? { ...m, quizClosed: true } : m)),
+    );
+  };
+
+  /** Ask for follow-up questions to this answer, and attach them to it when they arrive. */
+  const addFollowUps = async (reply: Message, question: string) => {
+    const questions = await fetchSuggestions({
+      mode: 'follow_up',
+      question,
+      answer: reply.content,
+      chat_model: settings.chat_model,
+    });
+    if (questions.length === 0) return;
+    // Matched by identity: after a new chat the reply is gone and nothing changes.
+    setMessages((prev) => prev.map((m) => (m === reply ? { ...m, followUps: questions } : m)));
+  };
+
+  const sendMessage = async (text: string, requestedMode: ChatMode = 'answer') => {
+    if (!text.trim() || isLoading) return;
     // undefined searches every document, [] none, and null means the document list
     // hasn't loaded, so the ticks can't be honoured yet (see lib/selection.ts).
     const scope = retrievalScope(selectedDocIds, documents.map((d) => d.id), documentsLoaded);
     if (scope === null) return;
 
-    const userMessage = input.trim();
+    const mode: ChatMode = requestedMode === 'answer' && answeringQuiz ? 'quiz_check' : requestedMode;
+    const userMessage = text.trim();
     setInput('');
     setMessages((prev) => [...prev, { role: 'user', content: userMessage }]);
     setIsLoading(true);
@@ -272,6 +327,7 @@ export default function Home() {
           history: messages.map(({ role, content }) => ({ role, content })), // Only send role and content, not sources
           settings: settings,
           document_ids: scope,
+          mode,
         }),
       });
 
@@ -281,15 +337,15 @@ export default function Home() {
       }
 
       const data: ChatResponse = await res.json();
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: data.answer,
-          sources: data.sources,
-          weakMatches: data.weak_matches,
-        },
-      ]);
+      const reply: Message = {
+        role: 'assistant',
+        content: data.answer,
+        sources: data.sources,
+        weakMatches: data.weak_matches,
+        kind: mode,
+      };
+      setMessages((prev) => [...prev, reply]);
+      if (mode === 'answer') void addFollowUps(reply, userMessage);
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : 'An error occurred';
       setError(errorMessage);
@@ -303,6 +359,27 @@ export default function Home() {
     } finally {
       setIsLoading(false);
     }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void sendMessage(input);
+  };
+
+  const startQuiz = () => {
+    void sendMessage('Quiz me on my ticked documents.', 'quiz');
+  };
+
+  /** Download this conversation, with its sources, as a Markdown file. */
+  const saveConversation = () => {
+    const now = new Date();
+    const markdown = conversationMarkdown(messages, APP_NAME, now.toLocaleString());
+    const url = URL.createObjectURL(new Blob([markdown], { type: 'text/markdown' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = conversationFilename(now);
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
   };
 
   const processFiles = useCallback(async (files: File[]) => {
@@ -668,6 +745,40 @@ export default function Home() {
 
   const searchScope = scopeLabel(selectedDocIds, documents.map((d) => d.id), documentsLoaded);
 
+  // Opening questions from the ticked documents, fetched once per new chat (or refresh)
+  // rather than on every tick, since each one is an AI call.
+  const canSuggest = documentsLoaded && documents.length > 0 && searchScope !== 'no documents';
+  const scopeRef = useRef<string[] | undefined | null>(undefined);
+  useEffect(() => {
+    scopeRef.current = retrievalScope(selectedDocIds, documents.map((d) => d.id), documentsLoaded);
+  }, [selectedDocIds, documents, documentsLoaded]);
+
+  useEffect(() => {
+    if (!canSuggest) return;
+    const key = chatKey;
+    let cancelled = false;
+    // Wait a moment, so the scope effect above has run with the loaded document list.
+    const timer = setTimeout(() => {
+      fetchSuggestions({
+        mode: 'start',
+        document_ids: scopeRef.current ?? undefined,
+        chat_model: settings.chat_model,
+      }).then((questions) => {
+        if (!cancelled) setStartSuggestions({ key, questions });
+      });
+    }, 0);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+    // settings.chat_model is read when the fetch starts; changing it alone needn't refetch.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatKey, canSuggest]);
+
+  const suggestionsLoading = canSuggest && startSuggestions?.key !== chatKey;
+  const documentSuggestions =
+    canSuggest && startSuggestions?.key === chatKey ? startSuggestions.questions : [];
+
   const handleNewChat = () => {
     if (messages.length > 0 && !confirm('Start a new chat? Current conversation will be cleared.')) {
       return;
@@ -676,6 +787,7 @@ export default function Home() {
     setInput('');
     setError(null);
     setExpandedSources(new Set());
+    setChatKey((k) => k + 1);
   };
 
   const toggleSources = (messageIndex: number) => {
@@ -864,7 +976,7 @@ export default function Home() {
               <Menu className="w-5 h-5 text-slate-600" />
             </button>
             <div className="flex-1">
-              <h1 className="text-xl font-semibold text-slate-800">MBA Copilot</h1>
+              <h1 className="text-xl font-semibold text-slate-800">{APP_NAME}</h1>
               <div className="flex items-center gap-3">
                 <p className="text-sm text-slate-500 hidden sm:block">
                   Searching {searchScope}
@@ -900,11 +1012,34 @@ export default function Home() {
               </div>
             </div>
             <button
-              onClick={handleNewChat}
-              className="p-2 hover:bg-slate-100 rounded-lg transition-colors"
-              title="New Chat"
+              onClick={startQuiz}
+              disabled={isLoading || !canSuggest}
+              className="flex items-center gap-1.5 p-2 text-sm text-slate-600 hover:bg-slate-100 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              title={
+                canSuggest
+                  ? 'Five practice questions on your ticked documents'
+                  : 'Upload and tick documents to be quizzed on them'
+              }
             >
-              <MessageSquarePlus className="w-5 h-5 text-slate-600" />
+              <GraduationCap className="w-5 h-5" />
+              <span className="hidden md:inline">Quiz me</span>
+            </button>
+            <button
+              onClick={saveConversation}
+              disabled={messages.length === 0}
+              className="flex items-center gap-1.5 p-2 text-sm text-slate-600 hover:bg-slate-100 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              title="Download this conversation, with its sources, as a Markdown file"
+            >
+              <Download className="w-5 h-5" />
+              <span className="hidden md:inline">Save</span>
+            </button>
+            <button
+              onClick={handleNewChat}
+              className="flex items-center gap-1.5 p-2 text-sm text-slate-600 hover:bg-slate-100 rounded-lg transition-colors"
+              title="Start a new chat"
+            >
+              <MessageSquarePlus className="w-5 h-5" />
+              <span className="hidden md:inline">New chat</span>
             </button>
             <button
               onClick={() => setSettingsOpen(true)}
@@ -921,22 +1056,51 @@ export default function Home() {
               <div className="max-w-2xl mx-auto text-center py-8 sm:py-12">
                 <Sparkles className="w-12 h-12 mx-auto mb-4 text-columbia-500" />
                 <h2 className="text-2xl font-semibold text-slate-800 mb-2">
-                  Welcome to MBA Copilot
+                  Welcome to {APP_NAME}
                 </h2>
                 <p className="text-slate-600 mb-8">
                   Upload your course materials and ask questions. I&apos;ll help you understand
-                  concepts, summarize readings, and prepare for discussions.
+                  concepts, summarize readings, and prepare for discussions. Click{' '}
+                  <strong>Quiz me</strong> to test yourself.
                 </p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {suggestedQuestions.map((q, i) => (
+                {canSuggest && (
+                  <div className="flex items-center justify-between mb-3 text-xs text-slate-500">
+                    <span className="flex items-center gap-1.5">
+                      <Lightbulb className="w-4 h-4 text-columbia-500" />
+                      {suggestionsLoading
+                        ? 'Finding questions in your documents…'
+                        : documentSuggestions.length > 0
+                          ? `Questions from ${searchScope}`
+                          : 'Some questions to start with'}
+                    </span>
                     <button
-                      key={i}
-                      onClick={() => setInput(q)}
-                      className="p-3 text-left text-sm text-slate-600 bg-white border border-slate-200 rounded-lg hover:border-columbia-400 hover:bg-columbia-50 transition-colors"
+                      onClick={() => setChatKey((k) => k + 1)}
+                      disabled={suggestionsLoading}
+                      className="flex items-center gap-1 hover:text-columbia-600 disabled:opacity-50"
+                      title="Suggest different questions from the documents ticked now"
                     >
-                      {q}
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      New suggestions
                     </button>
-                  ))}
+                  </div>
+                )}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {suggestionsLoading
+                    ? [0, 1, 2, 3].map((i) => (
+                        <div key={i} className="h-12 rounded-lg bg-slate-100 animate-pulse" />
+                      ))
+                    : (documentSuggestions.length > 0 ? documentSuggestions : suggestedQuestions).map(
+                        (q, i) => (
+                          <button
+                            key={i}
+                            onClick={() => void sendMessage(q)}
+                            disabled={isLoading || !documentsLoaded}
+                            className="p-3 text-left text-sm text-slate-600 bg-white border border-slate-200 rounded-lg hover:border-columbia-400 hover:bg-columbia-50 transition-colors disabled:opacity-50"
+                          >
+                            {q}
+                          </button>
+                        ),
+                      )}
                 </div>
               </div>
             ) : (
@@ -993,10 +1157,18 @@ export default function Home() {
                                       <span className="font-semibold text-slate-800 text-xs">
                                         {source.filename}
                                       </span>
+                                      {sourceLocation(source.filename, source.page_start, source.page_end) && (
+                                        <span className="text-xs text-slate-500 whitespace-nowrap">
+                                          {sourceLocation(source.filename, source.page_start, source.page_end)}
+                                        </span>
+                                      )}
                                     </div>
-                                    <span className="text-xs font-bold text-columbia-600 bg-columbia-100 px-2 py-0.5 rounded-full">
-                                      {Math.round(source.score * 100)}%
-                                    </span>
+                                    {/* A quiz's passages are a random sample, so they have no relevance. */}
+                                    {msg.kind !== 'quiz' && (
+                                      <span className="text-xs font-bold text-columbia-600 bg-columbia-100 px-2 py-0.5 rounded-full">
+                                        {Math.round(source.score * 100)}%
+                                      </span>
+                                    )}
                                   </div>
                                   {source.text && (
                                     <p className="text-xs text-slate-600 leading-relaxed italic border-l-2 border-columbia-300 pl-3 py-1 bg-white/50 rounded">
@@ -1007,6 +1179,25 @@ export default function Home() {
                               ))}
                             </div>
                           )}
+                        </div>
+                      )}
+                      {i === messages.length - 1 && !isLoading && msg.followUps && msg.followUps.length > 0 && (
+                        <div className="mt-4 pt-3 border-t border-slate-200">
+                          <p className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 mb-2">
+                            <Lightbulb className="w-3.5 h-3.5 text-columbia-500" />
+                            Ask next
+                          </p>
+                          <div className="flex flex-col gap-1.5">
+                            {msg.followUps.map((q, j) => (
+                              <button
+                                key={j}
+                                onClick={() => void sendMessage(q)}
+                                className="text-left text-sm text-columbia-700 bg-columbia-50 hover:bg-columbia-100 border border-columbia-100 rounded-lg px-3 py-1.5 transition-colors"
+                              >
+                                {q}
+                              </button>
+                            ))}
+                          </div>
                         </div>
                       )}
                     </div>
@@ -1030,13 +1221,26 @@ export default function Home() {
 
           {/* Input */}
           <div className="border-t border-slate-200 bg-white p-4">
+            {answeringQuiz && !isLoading && (
+              <div className="max-w-3xl mx-auto mb-2 flex items-center justify-between gap-3 text-xs text-columbia-700 bg-columbia-50 border border-columbia-100 rounded-lg px-3 py-2">
+                <span className="flex items-center gap-1.5">
+                  <GraduationCap className="w-4 h-4" />
+                  Your next message is checked as your quiz answers.
+                </span>
+                <button onClick={closeQuiz} className="underline hover:text-columbia-900">
+                  Skip the quiz
+                </button>
+              </div>
+            )}
             <form onSubmit={handleSubmit} className="max-w-3xl mx-auto flex gap-3">
               <input
                 type="text"
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 placeholder={
-                  !documentsLoaded
+                  answeringQuiz
+                    ? 'Type your numbered answers, e.g. 1. … 2. …'
+                    : !documentsLoaded
                     ? (documentsError ?? 'Loading your documents...')
                     : documents.length === 0
                       ? 'Upload documents to get started...'

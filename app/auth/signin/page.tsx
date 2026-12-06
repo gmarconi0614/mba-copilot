@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation';
 import { useState } from 'react';
 
 import { signInErrorMessage } from '@/lib/auth-errors';
+import { APP_NAME } from '../../types';
 
 export default function SignInPage() {
   const [password, setPassword] = useState('');
@@ -48,7 +49,7 @@ export default function SignInPage() {
         </div>
 
         <h1 className="text-2xl font-semibold text-center text-slate-800 mb-2">
-          Welcome to MBA Copilot
+          Welcome to {APP_NAME}
         </h1>
         <p className="text-slate-500 text-center mb-6">
           Sign in to continue
